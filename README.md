@@ -1,25 +1,31 @@
 # crew
 
-Starts a team of Claude Code agents in a new [herdr](https://herdr.dev) workspace, one agent per pane.
+`crew` opens a [herdr](https://herdr.dev) workspace and starts a team of Claude Code agents in it. Each agent runs in its own pane. The orchestrator takes instructions from the user and assigns work to the other agents.
 
 ## Install
 
-You need [herdr](https://herdr.dev) (`brew install herdr`), [Claude Code](https://code.claude.com) and Python 3.9+. Then:
+Requirements:
+
+- [Claude Code](https://code.claude.com)
+- [herdr](https://herdr.dev) (`brew install herdr`)
+- Python 3.9+
+
+Clone the repo and link the script:
 
     git clone https://github.com/imarey96/herdr-crew.git
     cd herdr-crew
     mkdir -p ~/.local/bin
     ln -s "$PWD/crew" ~/.local/bin/crew
 
-`~/.local/bin` has to be on your `PATH`. Keep the clone, because `crew` reads its `roles/` directory.
+`~/.local/bin` must be on your `PATH`. Keep the clone in place, because `crew` reads the `roles/` folder from it.
 
-Developed on macOS with herdr 0.9.5 and Python 3.9.6. Other platforms are untested.
+Tested on macOS with herdr 0.9.5 and Python 3.9.6.
 
-## Before you run it
+## Permissions and cost
 
-Each agent is a full Claude Code session that can edit files and run commands on your machine. They start in Claude's `auto` permission mode, which asks you for approval less often than `manual`. Use `--permission-mode manual` if you want to approve actions yourself, and only point `crew` at directories you trust.
+Each agent is a Claude Code session that can edit files and run commands on your machine. Agents start in Claude's `auto` permission mode, which asks for approval less often than `manual`. To approve actions yourself, pass `--permission-mode manual`. Only run `crew` in folders you trust.
 
-Every agent uses tokens from your Claude plan or API account, so a team of three costs more than a single session.
+Every agent uses tokens from your Claude plan or API account, so a team of three costs more than one session.
 
 ## Usage
 
@@ -29,26 +35,36 @@ Every agent uses tokens from your Claude plan or API account, so a team of three
     crew new myapp --agents orchestrator,developer,tester:opus
     crew new myapp --dir ~/code/existing-repo
 
-`crew new` creates `~/projects/<name>` (set `CREW_ROOT` to change the parent), runs `git init`, opens a workspace and starts one agent per pane. The default team is `orchestrator,developer,tester`. Talk to the orchestrator.
+`crew new` creates a folder at `~/projects/<name>` and runs `git init` in it. It then opens the workspace and starts the agents. Set `CREW_ROOT` to change the parent folder, or pass `--dir` to use an existing one.
 
-The orchestrator runs on Opus and the other built-in roles on Sonnet. Override a role with `role:model`, using an alias such as `opus` or a full model ID. Defaults are in `DEFAULT_MODELS` in `crew`. Roles you add use your Claude Code default model unless you list them there.
+The default team is `orchestrator,developer,tester`. Use `--agents` to change it.
 
-Claude asks whether you trust a new folder. Answer in the orchestrator pane and the other agents start afterwards.
+Claude asks whether to trust a new folder. Answer in the orchestrator's pane, and the other agents start afterwards.
 
-## Messaging
+### Models
+
+The orchestrator runs on Opus. The other roles that come with `crew` run on Sonnet. To override a role, use `role:model`, where the model is an alias such as `opus` or a full model ID.
+
+The defaults are set in `DEFAULT_MODELS` in the `crew` script. Roles missing from that table use the model set in Claude Code.
+
+## Messages
 
     crew msg developer "The login form needs a loading state"
     crew msg all < notes.md
     crew status
 
-Agents use the same `crew msg` command with each other. Messages are logged in `.crew/messages.log`.
+`crew msg` sends a message to one agent, or to the whole team with `all`. Agents use the same command to message each other. Messages are logged in `.crew/messages.log`.
+
+`crew status` shows the state of each agent.
 
 ## Roles
 
-`crew roles` lists them. Each is a Markdown file in `roles/`, and its first line is the description teammates see. Add a file to add a role. `roles/_protocol.md` is appended to every role.
+`crew roles` lists the roles. Each role is a Markdown file in `roles/`, and its first line is the description that teammates see. To add a role, add a file. The text in `roles/_protocol.md` is appended to every role.
 
-Roles are copied to `.crew/roles/` in the project, where you can edit them for that project. `crew new` keeps existing copies, so delete them to pick up changes or a different team. `.crew/` is ignored by git.
+`crew new` copies the roles to `.crew/roles/` in the project, where they can be edited for that project. Existing copies are kept. Delete them to pick up changes to a role or to the team.
+
+Git ignores `.crew/`.
 
 ## License
 
-MIT. This is an independent project, not affiliated with Anthropic or herdr.
+MIT. This is an independent project, separate from Anthropic and herdr.
