@@ -12,8 +12,8 @@ Requirements:
 
 Clone the repo and link the script:
 
-    git clone https://github.com/imarey96/herdr-crew.git
-    cd herdr-crew
+    git clone https://github.com/imarey96/herdcrew.git
+    cd herdcrew
     mkdir -p ~/.local/bin
     ln -s "$PWD/crew" ~/.local/bin/crew
 
