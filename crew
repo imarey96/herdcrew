@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""crew: start a team of Claude Code agents in a new herdr workspace."""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+ROLES_DIR = Path(__file__).resolve().parent / "roles"
+DEFAULT_AGENTS = "orchestrator,developer,tester"
+LEAD = "orchestrator"
+# Roles not listed here use the model Claude Code is configured with.
+DEFAULT_MODELS = {
+    "orchestrator": "opus",
+    "developer": "sonnet",
+    "backend": "sonnet",
+    "frontend": "sonnet",
+    "tester": "sonnet",
+}
+STATE_DIR = ".crew"
+
+
+class CrewError(Exception):
+    pass
+
+
+class HerdrError(CrewError):
+    def __init__(self, code, message):
+        super().__init__(f"herdr: {message} ({code})")
+        self.code = code
+
+
+class Herdr:
+    def __init__(self, session=None):
+        self.base = ["herdr"] + (["--session", session] if session else [])
+
+    def __call__(self, *args):
+        proc = subprocess.run([*self.base, *map(str, args)], capture_output=True, text=True)
+        if proc.returncode:
+            raw = (proc.stderr or proc.stdout).strip()
+            try:
+                err = json.loads(raw)["error"]
+                raise HerdrError(err.get("code", "error"), err.get("message", raw))
+            except (ValueError, KeyError, TypeError):
+                raise HerdrError(f"exit {proc.returncode}", raw) from None
+        try:
+            return json.loads(proc.stdout).get("result", {})
+        except ValueError:
+            return {}
+
+    def running(self):
+        try:
+            self("workspace", "list")
+            return True
+        except HerdrError:
+            return False
+
+    def ensure_server(self):
+        if self.running():
+            return
+        print("Starting the herdr server")
+        subprocess.Popen(
+            [*self.base, "server"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if self.running():
+                return
+            time.sleep(0.3)
+        raise CrewError("the herdr server did not come up within 15 seconds")
+
+
+# ---------- roles and project files ----------
+
+def available_roles():
+    return sorted(p.stem for p in ROLES_DIR.glob("*.md") if not p.stem.startswith("_"))
+
+
+def slugify(name):
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not slug:
+        raise CrewError(f"'{name}' has no letters or digits to build a name from")
+    return slug
+
+
+def agent_name(slug, role):
+    """herdr requires [a-z][a-z0-9_-]{0,31}, unique across the whole server."""
+    prefix = slug if slug[0].isalpha() else f"p{slug}"
+    return f"{prefix[:31 - len(role)].rstrip('-')}-{role}"
+
+
+def parse_agents(spec):
+    """'orchestrator,developer:opus' -> [(role, model or None)], orchestrator first."""
+    agents = []
+    for item in filter(None, (part.strip() for part in spec.split(","))):
+        role, _, model = item.partition(":")
+        if role not in available_roles():
+            raise CrewError(f"unknown role '{role}'. Available: {', '.join(available_roles())}")
+        if role in (r for r, _ in agents):
+            raise CrewError(f"role '{role}' is listed twice")
+        agents.append((role, model or DEFAULT_MODELS.get(role)))
+    if LEAD not in (r for r, _ in agents):
+        agents.append((LEAD, DEFAULT_MODELS[LEAD]))
+    return sorted(agents, key=lambda a: a[0] != LEAD)
+
+
+def role_summary(role):
+    """The first line of a role file is its one-line description."""
+    return (ROLES_DIR / f"{role}.md").read_text().splitlines()[0].lstrip("# ").strip()
+
+
+def write_role_files(project, roles):
+    out = project / STATE_DIR / "roles"
+    out.mkdir(parents=True, exist_ok=True)
+    (project / STATE_DIR / ".gitignore").write_text("*\n")
+    protocol = (ROLES_DIR / "_protocol.md").read_text()
+    for role in roles:
+        target = out / f"{role}.md"
+        if target.exists():
+            continue  # keep per-project edits
+        roster = "\n".join(f"- `{r}`: {role_summary(r)}" for r in roles if r != role)
+        text = (ROLES_DIR / f"{role}.md").read_text() + "\n" + protocol
+        target.write_text(text.replace("{{role}}", role).replace("{{roster}}", roster))
+
+
+def find_project():
+    start = Path(os.environ.get("CREW_DIR") or Path.cwd()).resolve()
+    for path in (start, *start.parents):
+        if (path / STATE_DIR / "team.json").is_file():
+            return path, json.loads((path / STATE_DIR / "team.json").read_text())
+    raise CrewError("no crew project here (looked for .crew/team.json in this directory and its parents)")
+
+
+# ---------- launching ----------
+
+def build_panes(herdr, project, label, roles, focus):
+    """Orchestrator on the left half, everyone else stacked on the right."""
+    def env(role):
+        return ["--env", f"CREW_ROLE={role}", "--env", f"CREW_DIR={project}"]
+
+    created = herdr("workspace", "create", "--cwd", project, "--label", label,
+                    *env(roles[0]), "--focus" if focus else "--no-focus")
+    panes = {roles[0]: created["root_pane"]["pane_id"]}
+    previous, direction = roles[0], "right"
+    for i, role in enumerate(roles[1:]):
+        # --ratio is the share kept by the pane being split
+        ratio = 0.5 if direction == "right" else 1 / (len(roles) - i)
+        split = herdr("pane", "split", panes[previous], "--direction", direction,
+                      "--ratio", f"{ratio:.3f}", "--cwd", project, *env(role), "--no-focus")
+        panes[role] = split["pane"]["pane_id"]
+        previous, direction = role, "down"
+    for role, pane in panes.items():
+        herdr("pane", "rename", pane, role)
+    return created["workspace"]["workspace_id"], panes
+
+
+def start_agent(herdr, name, role, model, pane, mode):
+    args = ["--append-system-prompt-file", f"{STATE_DIR}/roles/{role}.md",
+            "--allowedTools", "Bash(crew msg *)", "Bash(crew status)",
+            "--permission-mode", mode, "--name", name]
+    if model:
+        args += ["--model", model]
+    deadline = time.time() + 20
+    while True:
+        try:
+            herdr("agent", "start", name, "--kind", "claude", "--pane", pane,
+                  "--timeout", 60000, "--", *args)
+            return
+        except HerdrError as err:
+            # A new pane's shell may still be loading its rc files.
+            if err.code == "agent_pane_busy" and time.time() < deadline:
+                time.sleep(0.5)
+                continue
+            raise
+
+
+def start_lead(herdr, name, role, model, pane, mode):
+    try:
+        start_agent(herdr, name, role, model, pane, mode)
+    except HerdrError as err:
+        if err.code != "agent_not_ready":
+            raise
+        print(f"  {role} is waiting on a dialog, probably folder trust. Answer it in its pane "
+              "and the rest of the team will start.")
+        herdr("agent", "wait", pane, "--until", "idle", "--until", "done", "--timeout", 600000)
+
+
+def cmd_new(args):
+    for tool in ("herdr", "claude"):
+        if not shutil.which(tool):
+            raise CrewError(f"'{tool}' is not on PATH")
+    agents = parse_agents(args.agents)
+    roles = [role for role, _ in agents]
+    slug = slugify(args.name)
+    root = Path(os.environ.get("CREW_ROOT", "~/projects")).expanduser()
+    project = (Path(args.dir).expanduser() if args.dir else root / slug).resolve()
+    names = {role: agent_name(slug, role) for role in roles}
+
+    herdr = Herdr(args.session)
+    herdr.ensure_server()
+    live = {a.get("name"): a for a in herdr("agent", "list").get("agents", [])}
+    taken = sorted(set(live) & set(names.values()))
+    if taken:
+        spaces = " ".join(sorted({live[n]["workspace_id"] for n in taken}))
+        raise CrewError(f"already running: {', '.join(taken)}. Close it with "
+                        f"'herdr workspace close {spaces}' or use another name")
+
+    existed = project.exists()
+    project.mkdir(parents=True, exist_ok=True)
+    print(f"{'Using existing' if existed else 'Created'} {project}")
+    if not args.no_git:
+        inside = subprocess.run(["git", "-C", str(project), "rev-parse", "--is-inside-work-tree"],
+                                capture_output=True)
+        if inside.returncode:
+            subprocess.run(["git", "init", "-q", str(project)], check=True)
+    write_role_files(project, roles)
+
+    workspace, panes = build_panes(herdr, project, slug, roles, focus=not args.no_focus)
+    team = {"project": slug, "workspace": workspace,
+            "agents": {r: {"name": names[r], "pane": panes[r]} for r in roles}}
+    (project / STATE_DIR / "team.json").write_text(json.dumps(team, indent=2) + "\n")
+    print(f"Workspace {workspace} ({slug}), starting {len(roles)} agents")
+
+    attach = os.environ.get("HERDR_ENV") != "1" and sys.stdout.isatty() and not args.no_focus
+    if not attach:
+        return launch_team(herdr, agents, names, panes, args)
+
+    # Open the herdr view now, so a folder-trust dialog in the lead's pane can be
+    # answered. A detached child finishes starting the team and logs to launch.log.
+    log_path = project / STATE_DIR / "launch.log"
+    if os.fork() == 0:
+        os.setsid()
+        with open(log_path, "w") as log, open(os.devnull) as null:
+            os.dup2(null.fileno(), 0)
+            os.dup2(log.fileno(), 1)
+            os.dup2(log.fileno(), 2)
+        try:
+            code = launch_team(herdr, agents, names, panes, args) or 0
+        except CrewError as err:
+            print(f"crew: {err}", file=sys.stderr)
+            code = 1
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+    print(f"Opening herdr. If the orchestrator asks to trust the folder, answer it there.\n"
+          f"Startup progress: {log_path}")
+    os.execvp("herdr", herdr.base)
+
+
+def launch_team(herdr, agents, names, panes, args):
+    def launch(agent, starter=start_agent):
+        role, model = agent
+        try:
+            starter(herdr, names[role], role, model, panes[role], args.permission_mode)
+            print(f"  {role} ready as {names[role]} in {panes[role]}")
+            return True
+        except HerdrError as err:
+            print(f"  {role} failed in {panes[role]}: {err}", file=sys.stderr)
+            return False
+
+    # The lead goes first so a folder-trust dialog only has to be answered once.
+    ok = launch(agents[0], start_lead)
+    if ok:
+        with ThreadPoolExecutor() as pool:
+            ok = all(list(pool.map(launch, agents[1:])))
+    if not ok:
+        raise CrewError("some agents did not start. The workspace is still open so you can inspect it")
+
+    if args.task:
+        herdr("agent", "prompt", names[LEAD], args.task)
+        print("Task sent to the orchestrator")
+
+
+# ---------- messaging ----------
+
+def resolve(herdr, project, entry):
+    """Find a teammate by name, or by pane if a herdr restart dropped the name."""
+    agents = herdr("agent", "list").get("agents", [])
+    for agent in agents:
+        if agent.get("name") == entry["name"]:
+            return agent
+    for agent in agents:
+        if agent["pane_id"] == entry["pane"] and Path(agent.get("cwd", "/")).resolve() == project:
+            return agent
+    return None
+
+
+def cmd_msg(args):
+    project, team = find_project()
+    sender = os.environ.get("CREW_ROLE") or next(
+        (r for r, e in team["agents"].items() if e["pane"] == os.environ.get("HERDR_PANE_ID")), "user")
+    text = sys.stdin.read() if args.text in ([], ["-"]) else " ".join(args.text)
+    if not text.strip():
+        raise CrewError("the message is empty")
+    targets = [r for r in team["agents"] if r != sender] if args.role == "all" else [args.role]
+    herdr, failed = Herdr(args.session), False
+    for role in targets:
+        if role not in team["agents"]:
+            raise CrewError(f"no '{role}' on this team. Members: {', '.join(team['agents'])}")
+        agent = resolve(herdr, project, team["agents"][role])
+        try:
+            if not agent:
+                raise CrewError("not running")
+            herdr("agent", "prompt", agent["pane_id"], f"[crew message from {sender}]\n{text.strip()}")
+        except CrewError as err:
+            failed = True
+            hint = ""
+            if getattr(err, "code", "") == "agent_blocked":
+                hint = ". It is waiting for the user to answer a dialog, so the message was not delivered"
+            print(f"crew: {role}: {err}{hint}", file=sys.stderr)
+            continue
+        with open(project / STATE_DIR / "messages.log", "a") as log:
+            log.write(f"--- {datetime.now():%Y-%m-%d %H:%M:%S} {sender} -> {role}\n{text.strip()}\n")
+        print(f"Delivered to {role}")
+    return int(failed)
+
+
+def cmd_status(args):
+    project, team = find_project()
+    herdr = Herdr(args.session)
+    print(f"{team['project']}  {project}")
+    for role, entry in team["agents"].items():
+        agent = resolve(herdr, project, entry)
+        print(f"  {role:<14} {agent['agent_status'] if agent else 'not running':<12} "
+              f"{agent['pane_id'] if agent else '-'}")
+
+
+def cmd_roles(_args):
+    for role in available_roles():
+        print(f"{role:<14} {role_summary(role)}")
+    print(f"\nAdd a role by creating {ROLES_DIR}/<role>.md")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="crew", description=__doc__)
+    parser.add_argument("--session", help="named herdr session to use (default: the current one)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    new = sub.add_parser("new", help="create a directory and workspace, then start the team")
+    new.add_argument("name", help="project name, used for the directory and workspace")
+    new.add_argument("-d", "--dir", help="project directory (default: ~/projects/<name>, or $CREW_ROOT/<name>)")
+    new.add_argument("-a", "--agents", default=DEFAULT_AGENTS, metavar="ROLE[:MODEL],...",
+                     help=f"default: {DEFAULT_AGENTS}. The orchestrator runs on opus, the other built-in roles on sonnet")
+    new.add_argument("-t", "--task", help="first instruction for the orchestrator")
+    new.add_argument("-p", "--permission-mode", default="auto",
+                     choices=["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"],
+                     help="Claude permission mode for every agent (default: auto)")
+    new.add_argument("--no-git", action="store_true", help="skip git init")
+    new.add_argument("--no-focus", action="store_true", help="leave the current workspace in view")
+    new.set_defaults(run=cmd_new)
+
+    msg = sub.add_parser("msg", help="send a message to a teammate, or to 'all'")
+    msg.add_argument("role")
+    msg.add_argument("text", nargs="*", help="message text; omit it to read stdin")
+    msg.set_defaults(run=cmd_msg)
+
+    sub.add_parser("status", help="show each agent's state").set_defaults(run=cmd_status)
+    sub.add_parser("roles", help="list the roles you can use").set_defaults(run=cmd_roles)
+
+    args = parser.parse_args()
+    sys.stdout.reconfigure(line_buffering=True)  # show progress when piped too
+    try:
+        return args.run(args) or 0
+    except CrewError as err:
+        print(f"crew: {err}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
