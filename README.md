@@ -33,6 +33,7 @@ Every agent uses tokens from your Claude plan or API account, so a team of three
     crew new myapp --task "Build a recipe sharing app with Next.js and Postgres"
     crew new myapp --agents orchestrator,backend,frontend,tester
     crew new myapp --agents orchestrator,developer,tester:opus
+    crew new myapp --effort xhigh
     crew new myapp --dir ~/code/existing-repo
 
 `crew new` creates a folder at `~/projects/<name>` and runs `git init` in it. It then opens the workspace and starts the agents. Set `CREW_ROOT` to change the parent folder, or pass `--dir` to use an existing one.
@@ -46,6 +47,12 @@ Claude asks whether to trust a new folder. Answer in the orchestrator's pane, an
 The orchestrator runs on Opus. The other roles that come with `crew` run on Sonnet. To override a role, use `role:model`, where the model is an alias such as `opus` or a full model ID.
 
 The defaults are set in `DEFAULT_MODELS` in the `crew` script. Roles missing from that table use the model set in Claude Code.
+
+### Effort
+
+The orchestrator runs at `high` effort. Pass `--effort xhigh` for more thinking, which uses more tokens. The flag also accepts `low`, `medium` and `max`. Other agents use the effort set in Claude Code.
+
+The default is set in `DEFAULT_LEAD_EFFORT` in the `crew` script.
 
 ## Messages
 

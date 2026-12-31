@@ -23,6 +23,7 @@ DEFAULT_MODELS = {
     "frontend": "sonnet",
     "tester": "sonnet",
 }
+DEFAULT_LEAD_EFFORT = "high"
 STATE_DIR = ".crew"
 
 
@@ -162,12 +163,14 @@ def build_panes(herdr, project, label, roles, focus):
     return created["workspace"]["workspace_id"], panes
 
 
-def start_agent(herdr, name, role, model, pane, mode):
+def start_agent(herdr, name, role, model, pane, mode, effort=None):
     args = ["--append-system-prompt-file", f"{STATE_DIR}/roles/{role}.md",
             "--allowedTools", "Bash(crew msg *)", "Bash(crew status)",
             "--permission-mode", mode, "--name", name]
     if model:
         args += ["--model", model]
+    if effort:
+        args += ["--effort", effort]
     deadline = time.time() + 20
     while True:
         try:
@@ -182,9 +185,9 @@ def start_agent(herdr, name, role, model, pane, mode):
             raise
 
 
-def start_lead(herdr, name, role, model, pane, mode):
+def start_lead(herdr, name, role, model, pane, mode, effort=None):
     try:
-        start_agent(herdr, name, role, model, pane, mode)
+        start_agent(herdr, name, role, model, pane, mode, effort)
     except HerdrError as err:
         if err.code != "agent_not_ready":
             raise
@@ -258,8 +261,9 @@ def cmd_new(args):
 def launch_team(herdr, agents, names, panes, args):
     def launch(agent, starter=start_agent):
         role, model = agent
+        effort = args.effort if role == LEAD else None
         try:
-            starter(herdr, names[role], role, model, panes[role], args.permission_mode)
+            starter(herdr, names[role], role, model, panes[role], args.permission_mode, effort)
             print(f"  {role} ready as {names[role]} in {panes[role]}")
             return True
         except HerdrError as err:
@@ -349,6 +353,9 @@ def main():
     new.add_argument("-d", "--dir", help="project directory (default: ~/projects/<name>, or $CREW_ROOT/<name>)")
     new.add_argument("-a", "--agents", default=DEFAULT_AGENTS, metavar="ROLE[:MODEL],...",
                      help=f"default: {DEFAULT_AGENTS}. The orchestrator runs on opus, the other built-in roles on sonnet")
+    new.add_argument("-e", "--effort", default=DEFAULT_LEAD_EFFORT,
+                     choices=["low", "medium", "high", "xhigh", "max"],
+                     help=f"thinking effort for the orchestrator (default: {DEFAULT_LEAD_EFFORT})")
     new.add_argument("-t", "--task", help="first instruction for the orchestrator")
     new.add_argument("-p", "--permission-mode", default="auto",
                      choices=["acceptEdits", "auto", "bypassPermissions", "manual", "dontAsk", "plan"],
